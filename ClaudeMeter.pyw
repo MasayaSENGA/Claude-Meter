@@ -1,6 +1,11 @@
+# /// script
+# requires-python = ">=3.8"
+# dependencies = []
+# ///
 # Claude Meter - Claude の利用制限の使用状況を常時表示する小さなウィンドウ（Python 版）
-# 標準ライブラリ（tkinter + ctypes）だけで動く。署名済みの pythonw.exe で実行するので、
-# 自作 exe を止める Smart App Control をオンにしたままでも起動できる。
+# 標準ライブラリの ctypes だけで動く（tkinter は使わない）。ウィンドウ・メニュー・設定画面は Win32 API と GDI+ で
+# 直接作っているので、tkinter が同梱されない・読み込めない Python（uv が管理する Python など）でも動く。
+# `uv run ClaudeMeter.pyw` でも、python.org の Python で `ClaudeMeter.pyw` をダブルクリックしても起動できる。
 import ctypes
 import ctypes.wintypes as wt
 import datetime as dt
@@ -14,13 +19,11 @@ import struct
 import sys
 import threading
 import time
-import tkinter as tk
-import tkinter.font as tkfont
+import traceback
 import urllib.error
 import urllib.request
 import winreg
 import zlib
-from tkinter import messagebox, ttk
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ICON_PATH = os.path.join(APP_DIR, "src", "app.ico")
@@ -117,6 +120,40 @@ _proto(gdi32.DeleteObject, wt.BOOL, wt.HGDIOBJ)
 _proto(gdi32.DeleteDC, wt.BOOL, wt.HDC)
 _proto(advapi32.RegLoadMUIStringW, wt.LONG, ctypes.c_void_p, wt.LPCWSTR, wt.LPWSTR, wt.DWORD, ctypes.c_void_p,
        wt.DWORD, wt.LPCWSTR)
+_proto(user32.SetTimer, ctypes.c_size_t, wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p)
+_proto(user32.KillTimer, wt.BOOL, wt.HWND, ctypes.c_size_t)
+_proto(user32.ShowWindow, wt.BOOL, wt.HWND, ctypes.c_int)
+_proto(user32.SetWindowPos, wt.BOOL, wt.HWND, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+       ctypes.c_int, wt.UINT)
+_proto(user32.InvalidateRect, wt.BOOL, wt.HWND, ctypes.c_void_p, wt.BOOL)
+_proto(user32.UpdateWindow, wt.BOOL, wt.HWND)
+_proto(user32.BeginPaint, wt.HDC, wt.HWND, ctypes.c_void_p)
+_proto(user32.EndPaint, wt.BOOL, wt.HWND, ctypes.c_void_p)
+_proto(user32.SetLayeredWindowAttributes, wt.BOOL, wt.HWND, wt.COLORREF, ctypes.c_ubyte, wt.DWORD)
+_proto(user32.PostQuitMessage, None, ctypes.c_int)
+_proto(user32.DestroyWindow, wt.BOOL, wt.HWND)
+_proto(user32.IsWindowVisible, wt.BOOL, wt.HWND)
+_proto(user32.LoadCursorW, wt.HANDLE, wt.HINSTANCE, ctypes.c_void_p)
+_proto(user32.AdjustWindowRectEx, wt.BOOL, ctypes.POINTER(RECT), wt.DWORD, wt.BOOL, wt.DWORD)
+_proto(user32.SendMessageW, ctypes.c_ssize_t, wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_void_p)
+_proto(user32.SetWindowTextW, wt.BOOL, wt.HWND, wt.LPCWSTR)
+_proto(user32.GetWindowTextW, ctypes.c_int, wt.HWND, wt.LPWSTR, ctypes.c_int)
+_proto(user32.GetWindowTextLengthW, ctypes.c_int, wt.HWND)
+_proto(user32.EnableWindow, wt.BOOL, wt.HWND, wt.BOOL)
+_proto(user32.IsDialogMessageW, wt.BOOL, wt.HWND, ctypes.POINTER(wt.MSG))
+_proto(user32.PeekMessageW, wt.BOOL, ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT)
+_proto(user32.MessageBoxW, ctypes.c_int, wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT)
+_proto(user32.GetSysColorBrush, ctypes.c_void_p, ctypes.c_int)
+_proto(user32.SetFocus, wt.HWND, wt.HWND)
+_proto(gdi32.CreateFontW, wt.HANDLE, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.DWORD,
+       wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.LPCWSTR)
+_proto(gdi32.SetTextColor, wt.COLORREF, wt.HDC, wt.COLORREF)
+_proto(gdi32.SetBkMode, ctypes.c_int, wt.HDC, ctypes.c_int)
+_proto(gdi32.SetTextAlign, wt.UINT, wt.HDC, wt.UINT)
+_proto(gdi32.TextOutW, wt.BOOL, wt.HDC, ctypes.c_int, ctypes.c_int, wt.LPCWSTR, ctypes.c_int)
+_proto(gdi32.GetTextExtentPoint32W, wt.BOOL, wt.HDC, wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.SIZE))
+_proto(kernel32.CreateActCtxW, ctypes.c_void_p, ctypes.c_void_p)
+_proto(kernel32.ActivateActCtx, wt.BOOL, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t))
 if shcore is not None:
     _proto(shcore.GetDpiForMonitor, ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(wt.UINT),
            ctypes.POINTER(wt.UINT))
@@ -811,21 +848,16 @@ def load_icon(size_metric):
 
 
 class TrayIcon:
-    """タスクトレイのアイコン。専用スレッドで隠しウィンドウとメッセージループを持つ。
-    on_left / on_right はそのスレッドから呼ばれる（on_right には隠しウィンドウのハンドルを渡す）"""
-    WM_TRAY = 0x8001  # WM_APP + 1
+    """タスクトレイのアイコン。通知はメーターのウィンドウ（hwnd）が message で受け取る"""
     NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
     NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
 
-    def __init__(self, tip, on_left, on_right):
+    def __init__(self, hwnd, message, tip):
+        self.hwnd = hwnd
+        self._message = message
         self._tip = tip
-        self._on_left = on_left
-        self._on_right = on_right
-        self.hwnd = None
         self._icon = load_icon(49)  # SM_CXSMICON
-        self._ready = threading.Event()
-        threading.Thread(target=self._run, daemon=True).start()
-        self._ready.wait(5)
+        self.add()
 
     def _data(self, flags):
         nid = NOTIFYICONDATAW()
@@ -833,57 +865,23 @@ class TrayIcon:
         nid.hWnd = self.hwnd
         nid.uID = 1
         nid.uFlags = flags
-        nid.uCallbackMessage = self.WM_TRAY
+        nid.uCallbackMessage = self._message
         nid.hIcon = self._icon
         nid.szTip = self._tip[:127]
         return nid
 
-    def _add(self):
+    def add(self):  # エクスプローラーが再起動したときにも呼ぶ
         nid = self._data(self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP)
         shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid))
 
-    def _run(self):
-        self._proc = WNDPROC(self._wndproc)  # GC されないよう保持する
-        hinst = kernel32.GetModuleHandleW(None)
-        wc = WNDCLASSW()
-        wc.lpfnWndProc = self._proc
-        wc.hInstance = hinst
-        wc.lpszClassName = "ClaudeMeterTray"
-        user32.RegisterClassW(ctypes.byref(wc))
-        # エクスプローラーが再起動したらアイコンを登録し直す（ウィンドウ作成中にも _wndproc が呼ばれるので先に用意する）
-        self._taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
-        self.hwnd = user32.CreateWindowExW(0, "ClaudeMeterTray", "Claude Meter", 0, 0, 0, 0, 0,
-                                           None, None, hinst, None)
-        self._add()
-        self._ready.set()
-        msg = wt.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
-
-    def _wndproc(self, hwnd, msg, wparam, lparam):
-        if msg == self.WM_TRAY:
-            event = lparam & 0xFFFF
-            if event == 0x0202:  # WM_LBUTTONUP
-                self._on_left()
-            elif event == 0x0205:  # WM_RBUTTONUP
-                self._on_right(hwnd)
-            return 0
-        if msg == self._taskbar_created:
-            self._add()
-            return 0
-        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
-
     def set_tip(self, tip):
         self._tip = tip
-        if self.hwnd:
-            nid = self._data(self.NIF_TIP)
-            shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(nid))
+        nid = self._data(self.NIF_TIP)
+        shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(nid))
 
     def remove(self):
-        if self.hwnd:
-            nid = self._data(0)
-            shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(nid))
+        nid = self._data(0)
+        shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(nid))
 
 
 # ---------- 自動起動 ----------
@@ -916,10 +914,14 @@ def is_store_python():
     return "\\windowsapps\\" in sys.executable.lower()
 
 
+def message_box(text, icon):
+    user32.MessageBoxW(None, text, "Claude Meter", icon | 0x40000)  # MB_TOPMOST
+
+
 def set_startup(enable):
     if enable and is_store_python():
-        messagebox.showwarning("Claude Meter", "Microsoft Store 版の Python では「Windows 起動時に開始」を使えません。\n"
-                                               "python.org のインストーラーで入れた Python で起動してください。")
+        message_box("Microsoft Store 版の Python では「Windows 起動時に開始」を使えません。\n"
+                    "python.org のインストーラーか uv で入れた Python で起動してください。", 0x30)
         return
     try:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -931,7 +933,7 @@ def set_startup(enable):
                 except FileNotFoundError:
                     pass
     except OSError as ex:
-        messagebox.showerror("Claude Meter", "自動起動の設定に失敗しました: " + str(ex))
+        message_box("自動起動の設定に失敗しました: " + str(ex), 0x10)
 
 
 # ---------- 動作確認用の画面保存 ----------
@@ -967,265 +969,92 @@ def capture_png(path, x, y, w, h):
                 + chunk(b"IDAT", zlib.compress(data, 9)) + chunk(b"IEND", b""))
 
 
-# ---------- 設定画面 ----------
-class TimeInput(ttk.Frame):
-    """HH:MM を時・分のスピンボックスで入力する"""
-
-    def __init__(self, master, font, on_change):
-        super().__init__(master)
-        self.hour = tk.StringVar()
-        self.minute = tk.StringVar()
-        ttk.Spinbox(self, from_=0, to=23, wrap=True, width=3, format="%02.0f", font=font,
-                    textvariable=self.hour).pack(side="left")
-        ttk.Label(self, text=":").pack(side="left")
-        ttk.Spinbox(self, from_=0, to=59, wrap=True, width=3, format="%02.0f", font=font,
-                    textvariable=self.minute).pack(side="left")
-        self.hour.trace_add("write", lambda *_: on_change())
-        self.minute.trace_add("write", lambda *_: on_change())
-
-    @staticmethod
-    def _num(var, hi):
-        try:
-            return min(hi, max(0, int(float(var.get()))))
-        except ValueError:
-            return 0
-
-    def get(self):
-        return "%02d:%02d" % (self._num(self.hour, 23), self._num(self.minute, 59))
-
-    def set(self, hm):
-        m = parse_hm(hm, 0)
-        self.hour.set("%02d" % (m // 60))
-        self.minute.set("%02d" % (m % 60))
+# ---------- ウィンドウ共通 ----------
+WS_POPUP, WS_CHILD, WS_VISIBLE, WS_CAPTION, WS_SYSMENU = 0x80000000, 0x40000000, 0x10000000, 0xC00000, 0x80000
+WS_TABSTOP, WS_GROUP, WS_VSCROLL = 0x10000, 0x20000, 0x200000
+WS_EX_TOPMOST, WS_EX_TOOLWINDOW, WS_EX_LAYERED, WS_EX_CLIENTEDGE = 0x8, 0x80, 0x80000, 0x200
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE = 0x1, 0x2, 0x4, 0x10
+SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE = 0, 5, 4
+WM_DESTROY, WM_CLOSE, WM_PAINT, WM_ERASEBKGND, WM_SETFONT = 0x2, 0x10, 0xF, 0x14, 0x30
+WM_NCHITTEST, WM_NCDESTROY, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP = 0x84, 0x82, 0xA3, 0xA5
+WM_COMMAND, WM_TIMER, WM_HSCROLL, WM_CTLCOLORSTATIC = 0x111, 0x113, 0x114, 0x138
+WM_EXITSIZEMOVE, WM_DPICHANGED = 0x232, 0x2E0
+WM_TRAY, WM_RESULT = 0x8001, 0x8002  # WM_APP + 1, + 2
+HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 
 
-class SettingsDialog(tk.Toplevel):
-    # 表示先モニターの拡大率でフォントと寸法を決める（tk の自動スケールはシステム DPI 基準のため）
-    def __init__(self, master, s, startup_enabled, anchor, on_done):
-        super().__init__(master)
-        self.withdraw()
-        self.title("Claude Meter の設定")
-        self.resizable(False, False)
-        self.attributes("-topmost", True)  # 常に手前のメーターの裏に隠れないように
-        self.ok = False
-        self._on_done = on_done
-        self._building = True
+class PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [("hdc", wt.HDC), ("fErase", wt.BOOL), ("rcPaint", RECT), ("fRestore", wt.BOOL),
+                ("fIncUpdate", wt.BOOL), ("rgbReserved", ctypes.c_byte * 32)]
 
-        wa = work_area(*anchor)
-        self.scale = scale_at((wa[0] + wa[2]) // 2, (wa[1] + wa[3]) // 2)
-        self.font = tkfont.Font(self, family="Yu Gothic UI", size=-self.S(12))
-        self.bold = tkfont.Font(self, family="Yu Gothic UI", size=-self.S(12), weight="bold")
-        style = ttk.Style(self)
-        style.configure("CM.TLabel", font=self.font)
-        style.configure("CMBold.TLabel", font=self.bold)
-        style.configure("CMGray.TLabel", font=self.font, foreground="gray40")
-        style.configure("CM.TCheckbutton", font=self.font)
-        style.configure("CM.TRadiobutton", font=self.font)
-        style.configure("CM.TButton", font=self.font)
-        self.option_add("*TCombobox*Listbox.font", self.font)
 
-        self.zones = system_zones()
-        self._build()
-        self._load(s, startup_enabled)
-        self._building = False
-        self._update_local_peak()
+class ACTCTXW(ctypes.Structure):
+    _fields_ = [("cbSize", wt.ULONG), ("dwFlags", wt.DWORD), ("lpSource", wt.LPCWSTR),
+                ("wProcessorArchitecture", wt.WORD), ("wLangId", wt.WORD), ("lpAssemblyDirectory", wt.LPCWSTR),
+                ("lpResourceName", wt.LPCWSTR), ("lpApplicationName", wt.LPCWSTR), ("hModule", wt.HMODULE)]
 
-        self.update_idletasks()
-        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
-        self.geometry("+%d+%d" % (wa[0] + max(0, (wa[2] - wa[0] - w) // 2), wa[1] + max(0, (wa[3] - wa[1] - h) // 2)))
-        self.deiconify()
-        self.protocol("WM_DELETE_WINDOW", self._cancel)
-        self.bind("<Return>", lambda e: self._ok())
-        self.bind("<Escape>", lambda e: self._cancel())
-        self.grab_set()
-        self.focus_force()
 
-    def S(self, v):
-        return int(round(v * self.scale))
+class INITCOMMONCONTROLSEX(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("dwICC", wt.DWORD)]
 
-    def _build(self):
-        S = self.S
-        f = ttk.Frame(self, padding=S(12))
-        f.pack(fill="both", expand=True)
-        self._row = 0
 
-        def section(title):
-            ttk.Label(f, text=title, style="CMBold.TLabel").grid(
-                row=self._row, column=0, columnspan=2, sticky="w", pady=(0 if self._row == 0 else S(12), S(4)))
-            self._row += 1
+_actctx_cookie = ctypes.c_size_t()
 
-        def row(label, widget):
-            ttk.Label(f, text=label, style="CM.TLabel").grid(row=self._row, column=0, sticky="w",
-                                                              padx=(S(12), S(12)), pady=S(3))
-            widget.grid(row=self._row, column=1, sticky="w", pady=S(3))
-            self._row += 1
 
-        def flow(*widgets_fn):
-            p = ttk.Frame(f)
-            for fn in widgets_fn:
-                fn(p).pack(side="left", padx=(0, S(6)))
-            return p
+def enable_visual_styles():
+    """コモンコントロール v6（今どきの見た目）を使うよう、マニフェストを有効にする。失敗しても旧スタイルで動く"""
+    try:
+        path = os.path.join(APP_DIR, "src", "comctl6.manifest")
+        if os.path.exists(path):
+            ctx = ACTCTXW()
+            ctx.cbSize = ctypes.sizeof(ACTCTXW)
+            ctx.lpSource = path
+            h = kernel32.CreateActCtxW(ctypes.byref(ctx))
+            if h not in (None, 0, ctypes.c_void_p(-1).value):
+                kernel32.ActivateActCtx(h, ctypes.byref(_actctx_cookie))
+        icc = INITCOMMONCONTROLSEX(ctypes.sizeof(INITCOMMONCONTROLSEX), 0x14)  # ICC_BAR_CLASSES | ICC_UPDOWN_CLASS
+        ctypes.WinDLL("comctl32").InitCommonControlsEx(ctypes.byref(icc))
+    except Exception:
+        pass
 
-        def check(text, var):
-            return ttk.Checkbutton(f, text=text, variable=var, style="CM.TCheckbutton")
 
-        self.refresh = tk.StringVar()
-        self.tz_box = ttk.Combobox(f, state="readonly", width=56, font=self.font,
-                                   values=[z.display for z in self.zones])
-        self.weekdays_only = tk.BooleanVar()
-        self.style_var = tk.StringVar()
-        self.layout_var = tk.StringVar()
-        self.gauge_sweep = tk.BooleanVar()
-        self.show_fable = tk.BooleanVar()
-        self.show_credits = tk.BooleanVar()
-        self.top_most = tk.BooleanVar()
-        self.opacity = tk.DoubleVar()
-        self.startup = tk.BooleanVar()
+def log_exception():
+    """ウィンドウプロシージャ内の例外はどこにも出ないので、設定フォルダのファイルに残す"""
+    try:
+        os.makedirs(Settings.DIR, exist_ok=True)
+        with open(os.path.join(Settings.DIR, "error.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + traceback.format_exc() + "\n")
+    except Exception:
+        pass
 
-        section("更新")
-        row("更新間隔", flow(
-            lambda p: ttk.Spinbox(p, from_=1, to=60, width=4, font=self.font, textvariable=self.refresh),
-            lambda p: ttk.Label(p, text="分ごと", style="CM.TLabel")))
 
-        section("ピークタイム")
-        row("基準タイムゾーン", self.tz_box)
-        times = ttk.Frame(f)
-        self.peak_start = TimeInput(times, self.font, self._update_local_peak)
-        self.peak_start.pack(side="left")
-        ttk.Label(times, text=" 〜 ", style="CM.TLabel").pack(side="left")
-        self.peak_end = TimeInput(times, self.font, self._update_local_peak)
-        self.peak_end.pack(side="left")
-        row("時間帯", times)
-        row("", check("平日のみ（土日はオフピーク）", self.weekdays_only))
-        self.local_peak = ttk.Label(f, style="CMGray.TLabel")
-        row("", self.local_peak)
+def send(hwnd, msg, wp=0, lp=0):
+    return user32.SendMessageW(hwnd, msg, wp, lp)
 
-        section("表示")
-        row("表示形式", flow(
-            lambda p: ttk.Radiobutton(p, text="バー", value="bar", variable=self.style_var, style="CM.TRadiobutton"),
-            lambda p: ttk.Radiobutton(p, text="スピードメーター", value="gauge", variable=self.style_var,
-                                      style="CM.TRadiobutton")))
-        layout = ttk.Frame(f)
-        self.layout_h = ttk.Radiobutton(layout, text="横並び", value="h", variable=self.layout_var,
-                                        style="CM.TRadiobutton")
-        self.layout_v = ttk.Radiobutton(layout, text="縦並び", value="v", variable=self.layout_var,
-                                        style="CM.TRadiobutton")
-        self.layout_h.pack(side="left", padx=(0, S(6)))
-        self.layout_v.pack(side="left")
-        row("メーターの並び", layout)
-        self.sweep_check = check("起動時に針を最大まで振り切る（スイープ）", self.gauge_sweep)
-        row("", self.sweep_check)
-        row("", check("週間制限（Fable）を表示", self.show_fable))
-        row("", check("追加クレジットを表示（有効なときのみ）", self.show_credits))
-        row("", check("常に手前に表示", self.top_most))
-        op = ttk.Frame(f)
-        ttk.Scale(op, from_=30, to=100, length=S(200), variable=self.opacity,
-                  command=lambda v: self._update_opacity_label()).pack(side="left")
-        self.opacity_label = ttk.Label(op, style="CM.TLabel")
-        self.opacity_label.pack(side="left", padx=(S(6), 0))
-        row("不透明度", op)
-        row("", check("Windows 起動時に開始", self.startup))
 
-        buttons = ttk.Frame(f)
-        buttons.grid(row=self._row, column=0, columnspan=2, sticky="e", pady=(S(12), 0))
-        for text, cmd in (("キャンセル", self._cancel), ("OK", self._ok), ("既定に戻す", self._reset)):
-            ttk.Button(buttons, text=text, command=cmd, style="CM.TButton", width=10).pack(side="right", padx=(S(6), 0))
+def send_text(hwnd, msg, text, wp=0):
+    buf = ctypes.create_unicode_buffer(text)
+    return user32.SendMessageW(hwnd, msg, wp, ctypes.addressof(buf))
 
-        self.tz_box.bind("<<ComboboxSelected>>", lambda e: self._update_local_peak())
-        self.weekdays_only.trace_add("write", lambda *_: self._update_local_peak())
-        self.style_var.trace_add("write", lambda *_: self._update_layout_enabled())
 
-    def _load(self, s, startup_enabled):
-        self.refresh.set(str(min(60, max(1, s.refresh_minutes))))
-        idx = next((i for i, z in enumerate(self.zones) if z.id == s.peak_time_zone), 0)
-        if self.zones:
-            self.tz_box.current(idx)
-        self.peak_start.set(s.peak_start)
-        self.peak_end.set(s.peak_end)
-        self.weekdays_only.set(s.peak_weekdays_only)
-        self.style_var.set(s.style)
-        self.layout_var.set("v" if s.gauge_vertical else "h")
-        self.show_fable.set(s.show_fable)
-        self.show_credits.set(s.show_credits)
-        self.gauge_sweep.set(s.gauge_sweep)
-        self.top_most.set(s.top_most)
-        self.opacity.set(round(min(1.0, max(0.3, s.opacity)) * 100))
-        self._update_opacity_label()
-        self.startup.set(startup_enabled)
-        self._update_layout_enabled()
+def get_text(hwnd):
+    n = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.GetWindowTextW(hwnd, buf, n + 1)
+    return buf.value
 
-    def apply_to(self, s):
-        try:
-            s.refresh_minutes = min(60, max(1, int(float(self.refresh.get()))))
-        except ValueError:
-            pass
-        if self.zones and self.tz_box.current() >= 0:
-            s.peak_time_zone = self.zones[self.tz_box.current()].id
-        s.peak_start = self.peak_start.get()
-        s.peak_end = self.peak_end.get()
-        s.peak_weekdays_only = self.weekdays_only.get()
-        s.style = "gauge" if self.style_var.get() == "gauge" else "bar"
-        s.gauge_vertical = self.layout_var.get() == "v"
-        s.show_fable = self.show_fable.get()
-        s.show_credits = self.show_credits.get()
-        s.gauge_sweep = self.gauge_sweep.get()
-        s.top_most = self.top_most.get()
-        s.opacity = int(round(self.opacity.get())) / 100.0
 
-    @property
-    def startup_enabled(self):
-        return self.startup.get()
+def make_font(face, px, bold=False):
+    # 負の高さはピクセル指定（拡大率は呼び出し側で掛ける）
+    return gdi32.CreateFontW(-px, 0, 0, 0, 700 if bold else 400, 0, 0, 0, 1, 0, 0, 5, 0, face)  # CLEARTYPE_QUALITY
 
-    def _update_opacity_label(self):
-        self.opacity_label.configure(text="%d%%" % int(round(self.opacity.get())))
 
-    # 並びとスイープの指定はスピードメーターのときだけ意味がある
-    def _update_layout_enabled(self):
-        state = ["!disabled"] if self.style_var.get() == "gauge" else ["disabled"]
-        for w in (self.layout_h, self.layout_v, self.sweep_check):
-            w.state(state)
-
-    # 選んだタイムゾーンの時間帯が、この PC の時刻で今日何時になるかを示す
-    def _update_local_peak(self):
-        if self._building:
-            return
-        if not self.zones or self.tz_box.current() < 0:
-            self.local_peak.configure(text="")
-            return
-        zone = self.zones[self.tz_box.current()]
-        today_there = zone.to_local(utc_now()).date()
-        ps, pe = parse_hm(self.peak_start.get(), 0), parse_hm(self.peak_end.get(), 0)
-        base = dt.datetime.combine(today_there, dt.time())
-        s = utc_to_machine(zone.to_utc(base + dt.timedelta(minutes=ps)))
-        e = utc_to_machine(zone.to_utc(base + dt.timedelta(minutes=pe)))
-        if e <= s:
-            e += dt.timedelta(days=1)
-        self.local_peak.configure(
-            text="この PC の時刻では " + s.strftime("%H:%M") + "〜" + ("翌" if e.date() > s.date() else "")
-            + e.strftime("%H:%M") + ("（基準タイムゾーンの平日のみ）" if self.weekdays_only.get() else "（毎日）"))
-
-    def _reset(self):
-        self._building = True
-        self._load(Settings(), self.startup.get())
-        self._building = False
-        self._update_local_peak()
-
-    def _ok(self):
-        self.ok = True
-        self._close()
-
-    def _cancel(self):
-        self._close()
-
-    def _close(self):
-        self.grab_release()
-        self.withdraw()
-        self._on_done(self)
-        self.destroy()
+def colorref(c):
+    return c[0] | (c[1] << 8) | (c[2] << 16)
 
 
 # ---------- GDI+ ----------
-# tk のキャンバスは図形をアンチエイリアスしないので、図形は GDI+ で画像に描いてキャンバスに貼る
+# 図形は GDI+ でアンチエイリアスをかけて描く（文字は GDI）
 gdiplus = ctypes.WinDLL("gdiplus")
 _F = ctypes.c_float
 _P = ctypes.c_void_p
@@ -1238,8 +1067,7 @@ class GdiplusStartupInput(ctypes.Structure):
 
 
 for _name, _args in (("GdiplusStartup", (ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(GdiplusStartupInput), _P)),
-                     ("GdipCreateBitmapFromScan0", (ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, _P, _PP)),
-                     ("GdipGetImageGraphicsContext", (_P, _PP)),
+                     ("GdipCreateFromHDC", (_P, _PP)),
                      ("GdipSetSmoothingMode", (_P, ctypes.c_int)),
                      ("GdipGraphicsClear", (_P, ctypes.c_uint32)),
                      ("GdipCreatePen1", (ctypes.c_uint32, _F, ctypes.c_int, _PP)),
@@ -1257,8 +1085,7 @@ for _name, _args in (("GdiplusStartup", (ctypes.POINTER(ctypes.c_size_t), ctypes
                      ("GdipDeletePen", (_P,)),
                      ("GdipDeleteBrush", (_P,)),
                      ("GdipDeletePath", (_P,)),
-                     ("GdipDeleteGraphics", (_P,)),
-                     ("GdipDisposeImage", (_P,))):
+                     ("GdipDeleteGraphics", (_P,))):
     _proto(getattr(gdiplus, _name), ctypes.c_int, *_args)
 
 _gdiplus_token = None
@@ -1269,21 +1096,21 @@ def argb(c, a=255):
 
 
 class Painter:
-    """GDI+ でアンチエイリアスをかけて図形を描き、tk の PhotoImage にする"""
+    """デバイスコンテキストに GDI+ でアンチエイリアスをかけて図形を描く。描いた順に重なる"""
 
-    def __init__(self, w, h, back):
+    def __init__(self, hdc, back):
         global _gdiplus_token
         if _gdiplus_token is None:
             token = ctypes.c_size_t()
             gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(GdiplusStartupInput(1, None, False, False)), None)
             _gdiplus_token = token
-        self.w, self.h = w, h
-        self.buf = (ctypes.c_ubyte * (w * h * 4))()
-        self.bmp, self.g = _P(), _P()
-        gdiplus.GdipCreateBitmapFromScan0(w, h, w * 4, 0x26200A, self.buf, ctypes.byref(self.bmp))  # 32bppARGB
-        gdiplus.GdipGetImageGraphicsContext(self.bmp, ctypes.byref(self.g))
+        self.g = _P()
+        gdiplus.GdipCreateFromHDC(hdc, ctypes.byref(self.g))
         gdiplus.GdipSetSmoothingMode(self.g, 4)  # AntiAlias
         gdiplus.GdipGraphicsClear(self.g, argb(back))
+
+    def close(self):
+        gdiplus.GdipDeleteGraphics(self.g)
 
     def _pen(self, c, width, alpha=255, round_cap=False):
         p = _P()
@@ -1327,14 +1154,6 @@ class Painter:
         gdiplus.GdipFillPath(self.g, b, path)
         gdiplus.GdipDeletePath(path)
         gdiplus.GdipDeleteBrush(b)
-
-    def to_photo(self, master):
-        gdiplus.GdipDeleteGraphics(self.g)
-        gdiplus.GdipDisposeImage(self.bmp)
-        bgra = bytes(self.buf)
-        rgb = bytearray(self.w * self.h * 3)
-        rgb[0::3], rgb[1::3], rgb[2::3] = bgra[2::4], bgra[1::4], bgra[0::4]
-        return tk.PhotoImage(master=master, data=b"P6 %d %d 255\n" % (self.w, self.h) + bytes(rgb), format="ppm")
 
 
 # ---------- 表示 ----------
@@ -1389,7 +1208,310 @@ def format_span(d):
     return "あと%d日%d時間" % (s // 86400, s // 3600 % 24)
 
 
+# ---------- 設定画面 ----------
+_dialogs = {}  # hwnd → SettingsDialog
+
+
+def _dialog_wndproc(hwnd, msg, wp, lp):
+    d = _dialogs.get(hwnd)
+    r = None
+    if d is not None:
+        try:
+            r = d.handle(msg, wp, lp)
+        except Exception:
+            log_exception()
+    if msg == WM_NCDESTROY:
+        _dialogs.pop(hwnd, None)
+    if r is None:
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
+    return r
+
+
+_dialog_proc = WNDPROC(_dialog_wndproc)  # GC されないよう保持する
+
+
+class SettingsDialog:
+    """Win32 の標準コントロールで作った設定画面。表示先モニターの拡大率で寸法とフォントを決める"""
+    CLASS = "ClaudeMeterSettings"
+    ID_OK, ID_CANCEL = 1, 2  # IsDialogMessage が Enter / Esc で送る ID
+    ID_RESET, ID_STYLE_BAR, ID_STYLE_GAUGE, ID_LAYOUT_H, ID_LAYOUT_V, ID_TZ, ID_WEEKDAYS = range(100, 107)
+    ID_TIMES = (110, 111, 112, 113)  # 開始の時・分、終了の時・分
+    W, H = 560, 512  # 100% 時のクライアント領域
+
+    def __init__(self, s, startup_enabled, anchor, on_done):
+        self.ok = False
+        self._on_done = on_done
+        self._building = True
+        self._closed = False
+        wa = work_area(*anchor)
+        self.scale = scale_at((wa[0] + wa[2]) // 2, (wa[1] + wa[3]) // 2)
+        self.font = make_font("Yu Gothic UI", self.S(12))
+        self.bold = make_font("Yu Gothic UI", self.S(12), True)
+        self.zones = system_zones()
+        self._hinst = kernel32.GetModuleHandleW(None)
+
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = _dialog_proc
+        wc.hInstance = self._hinst
+        wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))  # IDC_ARROW
+        wc.hbrBackground = 16  # COLOR_BTNFACE + 1
+        wc.lpszClassName = self.CLASS
+        user32.RegisterClassW(ctypes.byref(wc))  # 2回目以降は失敗するが、登録済みなので構わない
+
+        style, ex = WS_POPUP | WS_CAPTION | WS_SYSMENU, WS_EX_TOPMOST  # 常に手前のメーターの裏に隠れないように
+        rc = RECT(0, 0, self.S(self.W), self.S(self.H))
+        user32.AdjustWindowRectEx(ctypes.byref(rc), style, False, ex)
+        w, h = rc.right - rc.left, rc.bottom - rc.top
+        x = wa[0] + max(0, (wa[2] - wa[0] - w) // 2)
+        y = wa[1] + max(0, (wa[3] - wa[1] - h) // 2)
+        self.hwnd = user32.CreateWindowExW(ex, self.CLASS, "Claude Meter の設定", style, x, y, w, h,
+                                           None, None, self._hinst, None)
+        _dialogs[self.hwnd] = self
+        self._build()
+        self._load(s, startup_enabled)
+        self._building = False
+        self._update_local_peak()
+        user32.ShowWindow(self.hwnd, SW_SHOW)
+        user32.SetForegroundWindow(self.hwnd)
+
+    def S(self, v):
+        return int(round(v * self.scale))
+
+    def _ctl(self, cls, text, style, x, y, w, h, cid=0, ex=0, bold=False):
+        S = self.S
+        hwnd = user32.CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h),
+                                      self.hwnd, cid, self._hinst, None)
+        send(hwnd, WM_SETFONT, self.bold if bold else self.font, 1)
+        return hwnd
+
+    def _label(self, text, x, y, w=140, h=22, bold=False):
+        return self._ctl("STATIC", text, 0x200, x, y, w, h, bold=bold)  # SS_CENTERIMAGE（縦中央）
+
+    def _check(self, text, x, y, w, cid=0, group=False):
+        return self._ctl("BUTTON", text, 0x3 | WS_TABSTOP | (WS_GROUP if group else 0), x, y, w, 22, cid)  # AUTOCHECKBOX
+
+    def _radio(self, text, x, y, w, cid, group=False):
+        return self._ctl("BUTTON", text, 0x9 | (WS_GROUP | WS_TABSTOP if group else 0), x, y, w, 22, cid)  # AUTORADIO
+
+    def _combo(self, x, y, w, cid, items, drop_h=200):
+        h = self._ctl("COMBOBOX", "", 0x3 | WS_TABSTOP | WS_VSCROLL, x, y, w, drop_h, cid)  # CBS_DROPDOWNLIST
+        for it in items:
+            send_text(h, 0x143, it)  # CB_ADDSTRING
+        return h
+
+    def _build(self):
+        L, C = 26, 170  # ラベルの列と入力欄の列
+        self._label("更新", 14, 10, bold=True)
+        self._label("更新間隔", L, 38)
+        self.refresh = self._ctl("EDIT", "", 0x2000 | 0x80 | WS_TABSTOP, C, 38, 50, 22, ex=WS_EX_CLIENTEDGE)  # ES_NUMBER
+        self.refresh_spin = self._ctl("msctls_updown32", "", 0x2 | 0x4 | 0x10 | 0x20, 0, 0, 0, 0)  # SETBUDDYINT|ALIGNRIGHT|AUTOBUDDY|ARROWKEYS
+        send(self.refresh_spin, 0x46F, 1, 60)  # UDM_SETRANGE32
+        self._label("分ごと", C + 60, 38, 60)
+
+        self._label("ピークタイム", 14, 76, bold=True)
+        self._label("基準タイムゾーン", L, 104)
+        self.tz_box = self._combo(C, 104, 376, self.ID_TZ, [z.display for z in self.zones], 300)
+        self._label("時間帯", L, 138)
+        hours = ["%02d" % i for i in range(24)]
+        minutes = ["%02d" % i for i in range(60)]
+        ids = self.ID_TIMES
+        self.start_h = self._combo(C, 138, 52, ids[0], hours)
+        self._label(":", C + 54, 138, 8)
+        self.start_m = self._combo(C + 64, 138, 52, ids[1], minutes)
+        self._label("〜", C + 124, 138, 26)
+        self.end_h = self._combo(C + 156, 138, 52, ids[2], hours)
+        self._label(":", C + 210, 138, 8)
+        self.end_m = self._combo(C + 220, 138, 52, ids[3], minutes)
+        self.weekdays_only = self._check("平日のみ（土日はオフピーク）", C, 172, 376, self.ID_WEEKDAYS)
+        self.local_peak = self._label("", C, 198, 376)
+
+        self._label("表示", 14, 232, bold=True)
+        self._label("表示形式", L, 258)
+        self.style_bar = self._radio("バー", C, 258, 60, self.ID_STYLE_BAR, True)
+        self.style_gauge = self._radio("スピードメーター", C + 66, 258, 150, self.ID_STYLE_GAUGE)
+        self._label("メーターの並び", L, 284)
+        self.layout_h = self._radio("横並び", C, 284, 76, self.ID_LAYOUT_H, True)
+        self.layout_v = self._radio("縦並び", C + 82, 284, 76, self.ID_LAYOUT_V)
+        self.gauge_sweep = self._check("起動時に針を最大まで振り切る（スイープ）", C, 310, 316, group=True)
+        self.show_fable = self._check("週間制限（Fable）を表示", C, 334, 316)
+        self.show_credits = self._check("追加クレジットを表示（有効なときのみ）", C, 358, 316)
+        self.top_most = self._check("常に手前に表示", C, 382, 316)
+        self._label("不透明度", L, 410)
+        self.opacity = self._ctl("msctls_trackbar32", "", 0x1 | WS_TABSTOP, C, 408, 220, 28)  # TBS_AUTOTICKS
+        send(self.opacity, 0x406, 1, 30 | (100 << 16))  # TBM_SETRANGE 30〜100
+        send(self.opacity, 0x414, 10)  # TBM_SETTICFREQ
+        self.opacity_label = self._label("", C + 228, 410, 50)
+        self.startup = self._check("Windows 起動時に開始", C, 440, 316)
+
+        bw, bh, by = 90, 28, self.H - 28 - 14
+        self._ctl("BUTTON", "キャンセル", WS_TABSTOP, self.W - 14 - bw, by, bw, bh, self.ID_CANCEL)
+        self._ctl("BUTTON", "OK", 0x1 | WS_TABSTOP, self.W - 14 - bw * 2 - 8, by, bw, bh, self.ID_OK)  # DEFPUSHBUTTON
+        self._ctl("BUTTON", "既定に戻す", WS_TABSTOP, self.W - 14 - bw * 3 - 16, by, bw, bh, self.ID_RESET)
+
+    def _checked(self, h):
+        return send(h, 0xF0) == 1  # BM_GETCHECK
+
+    def _set_checked(self, h, v):
+        send(h, 0xF1, 1 if v else 0)  # BM_SETCHECK
+
+    def _load(self, s, startup_enabled):
+        user32.SetWindowTextW(self.refresh, str(min(60, max(1, s.refresh_minutes))))
+        idx = next((i for i, z in enumerate(self.zones) if z.id == s.peak_time_zone), 0)
+        send(self.tz_box, 0x14E, idx)  # CB_SETCURSEL
+        for h, m, hm in ((self.start_h, self.start_m, s.peak_start), (self.end_h, self.end_m, s.peak_end)):
+            v = parse_hm(hm, 0)
+            send(h, 0x14E, v // 60)
+            send(m, 0x14E, v % 60)
+        self._set_checked(self.weekdays_only, s.peak_weekdays_only)
+        gauge = s.style == "gauge"
+        self._set_checked(self.style_bar, not gauge)
+        self._set_checked(self.style_gauge, gauge)
+        self._set_checked(self.layout_h, not s.gauge_vertical)
+        self._set_checked(self.layout_v, s.gauge_vertical)
+        self._set_checked(self.show_fable, s.show_fable)
+        self._set_checked(self.show_credits, s.show_credits)
+        self._set_checked(self.gauge_sweep, s.gauge_sweep)
+        self._set_checked(self.top_most, s.top_most)
+        send(self.opacity, 0x405, 1, int(round(min(1.0, max(0.3, s.opacity)) * 100)))  # TBM_SETPOS
+        self._update_opacity_label()
+        self._set_checked(self.startup, startup_enabled)
+        self._update_layout_enabled()
+
+    def apply_to(self, s):
+        try:
+            s.refresh_minutes = min(60, max(1, int(get_text(self.refresh))))
+        except ValueError:
+            pass
+        i = send(self.tz_box, 0x147)  # CB_GETCURSEL
+        if self.zones and 0 <= i < len(self.zones):
+            s.peak_time_zone = self.zones[i].id
+        s.peak_start = self._time(self.start_h, self.start_m)
+        s.peak_end = self._time(self.end_h, self.end_m)
+        s.peak_weekdays_only = self._checked(self.weekdays_only)
+        s.style = "gauge" if self._checked(self.style_gauge) else "bar"
+        s.gauge_vertical = self._checked(self.layout_v)
+        s.show_fable = self._checked(self.show_fable)
+        s.show_credits = self._checked(self.show_credits)
+        s.gauge_sweep = self._checked(self.gauge_sweep)
+        s.top_most = self._checked(self.top_most)
+        s.opacity = self._opacity_percent() / 100.0
+
+    @property
+    def startup_enabled(self):
+        return self._checked(self.startup)
+
+    def _time(self, h, m):
+        return "%02d:%02d" % (max(0, send(h, 0x147)), max(0, send(m, 0x147)))
+
+    def _opacity_percent(self):
+        return int(send(self.opacity, 0x400))  # TBM_GETPOS
+
+    def _update_opacity_label(self):
+        user32.SetWindowTextW(self.opacity_label, "%d%%" % self._opacity_percent())
+
+    # 並びとスイープの指定はスピードメーターのときだけ意味がある
+    def _update_layout_enabled(self):
+        on = self._checked(self.style_gauge)
+        for h in (self.layout_h, self.layout_v, self.gauge_sweep):
+            user32.EnableWindow(h, on)
+
+    # 選んだタイムゾーンの時間帯が、この PC の時刻で今日何時になるかを示す
+    def _update_local_peak(self):
+        if self._building:
+            return
+        i = send(self.tz_box, 0x147)
+        if not self.zones or not 0 <= i < len(self.zones):
+            user32.SetWindowTextW(self.local_peak, "")
+            return
+        zone = self.zones[i]
+        today_there = zone.to_local(utc_now()).date()
+        ps = parse_hm(self._time(self.start_h, self.start_m), 0)
+        pe = parse_hm(self._time(self.end_h, self.end_m), 0)
+        base = dt.datetime.combine(today_there, dt.time())
+        s = utc_to_machine(zone.to_utc(base + dt.timedelta(minutes=ps)))
+        e = utc_to_machine(zone.to_utc(base + dt.timedelta(minutes=pe)))
+        if e <= s:
+            e += dt.timedelta(days=1)
+        user32.SetWindowTextW(
+            self.local_peak,
+            "この PC の時刻では " + s.strftime("%H:%M") + "〜" + ("翌" if e.date() > s.date() else "")
+            + e.strftime("%H:%M") + ("（基準タイムゾーンの平日のみ）" if self._checked(self.weekdays_only) else "（毎日）"))
+
+    def _reset(self):
+        self._building = True
+        self._load(Settings(), self.startup_enabled)
+        self._building = False
+        self._update_local_peak()
+
+    def handle(self, msg, wp, lp):
+        """処理したら結果を、そうでなければ None を返す（None なら既定の処理に回る）"""
+        if msg == WM_COMMAND:
+            cid, code = wp & 0xFFFF, (wp >> 16) & 0xFFFF
+            if cid == self.ID_OK:
+                self._ok()
+            elif cid == self.ID_CANCEL:
+                self._cancel()
+            elif cid == self.ID_RESET:
+                self._reset()
+            elif cid in (self.ID_STYLE_BAR, self.ID_STYLE_GAUGE):
+                self._update_layout_enabled()
+            elif cid == self.ID_WEEKDAYS:
+                self._update_local_peak()
+            elif (cid == self.ID_TZ or cid in self.ID_TIMES) and code == 1:  # CBN_SELCHANGE
+                self._update_local_peak()
+            return 0
+        if msg == WM_HSCROLL:
+            self._update_opacity_label()
+            return 0
+        if msg == WM_CLOSE:
+            self._cancel()
+            return 0
+        if msg == WM_CTLCOLORSTATIC and lp == getattr(self, "local_peak", None):
+            gdi32.SetTextColor(wp, colorref((100, 100, 100)))
+            gdi32.SetBkMode(wp, 1)  # TRANSPARENT
+            return user32.GetSysColorBrush(15) or 0  # COLOR_BTNFACE
+        return None
+
+    def _ok(self):
+        self.ok = True
+        self._close()
+
+    def _cancel(self):
+        self._close()
+
+    def _close(self):
+        if self._closed:
+            return
+        self._closed = True
+        user32.ShowWindow(self.hwnd, SW_HIDE)
+        self._on_done(self)  # コントロールの値を読むので、破棄する前に呼ぶ
+        user32.DestroyWindow(self.hwnd)
+        for f in (self.font, self.bold):
+            gdi32.DeleteObject(f)
+
+
+
+
+_app = None
+
+
+def _main_wndproc(hwnd, msg, wp, lp):
+    r = None
+    if _app is not None:
+        try:
+            r = _app.handle(hwnd, msg, wp, lp)
+        except Exception:
+            log_exception()
+    if r is None:
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
+    return r
+
+
+_main_proc = WNDPROC(_main_wndproc)  # GC されないよう保持する
+
+
 class MeterApp:
+    CLASS = "ClaudeMeterWindow"
     GAUGE_CELL, GAUGE_ROW = 130, 134
     SMALL_CELL, SMALL_ROW = 73, 94  # 半分の大きさのスピードメーター（週間制限（Fable）・追加クレジット）
     # 起動時のスイープ（針が一度最大まで振り切ってから実際の値に戻る）
@@ -1397,12 +1519,15 @@ class MeterApp:
     # スピードメーター: 左下(0%)から右下(100%)まで 240° の文字盤と針（角度は時計回り、3時方向が 0°）
     GAUGE_START, GAUGE_SWEEP = 150.0, 240.0
     CMD_REFRESH, CMD_TOPMOST, CMD_STARTUP, CMD_TOGGLE, CMD_SETTINGS, CMD_EXIT = range(1, 7)
+    TIMER_CLOCK, TIMER_REFRESH, TIMER_SWEEP, TIMER_SNAPSHOT = 1, 2, 3, 4
 
     # snapshot_path を指定すると1回取得して描画を PNG に保存し終了する（動作確認用）。
     # forced_scale > 0 ならモニターの拡大率の代わりにその倍率で描く。
     # snapshot_style は表示形式の上書き（例: "gauge,vertical,nofable,nocredits"。保存はしない）。
-    def __init__(self, root, snapshot_path=None, forced_scale=0.0, snapshot_style=None):
-        self.root = root
+    def __init__(self, snapshot_path=None, forced_scale=0.0, snapshot_style=None):
+        global _app
+        _app = self
+        self.hwnd = None
         self.snapshot_path = snapshot_path
         self.settings = Settings.load()
         if snapshot_style is not None:
@@ -1411,29 +1536,29 @@ class MeterApp:
             self.settings.gauge_vertical = "vertical" in opts
             self.settings.show_fable = "nofable" not in opts
             self.settings.show_credits = "nocredits" not in opts
-        self.events = queue.Queue()  # 別スレッド（取得・トレイ）から tk スレッドへの受け渡し
+        self.events = queue.Queue()  # 取得スレッドからウィンドウのスレッドへの受け渡し
         self.last = None
         self.fetching = False
         self.sweeping = False
         self.sweep_t0 = 0.0
-        self._sweep_job = None
-        self._refresh_job = None
-        self._drag = (0, 0)
         self.peak = PeakClock()
         self.settings_dialog = None
         self.scale_forced = forced_scale > 0
         self.scale = 1.0
-        self.fonts = {k: tkfont.Font(root) for k in ("title", "label", "pct", "small")}
+        self.fonts = {}
+        self.hdc = None
+        self.painter = None
+        self.tray = None
+        self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
 
-        root.title("Claude Meter")
-        root.overrideredirect(True)  # 枠なし。タスクバーと Alt+Tab にも出ない
-        root.configure(bg=color(Theme.BACK))
-        try:
-            root.iconbitmap(default=ICON_PATH)
-        except tk.TclError:
-            pass
-        self.canvas = tk.Canvas(root, bg=color(Theme.BACK), highlightthickness=0, bd=0)
-        self.canvas.pack(fill="both", expand=True)
+        hinst = kernel32.GetModuleHandleW(None)
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = _main_proc
+        wc.hInstance = hinst
+        wc.hIcon = load_icon(11)  # SM_CXICON
+        wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))  # IDC_ARROW
+        wc.lpszClassName = self.CLASS
+        user32.RegisterClassW(ctypes.byref(wc))
 
         s = self.settings
         on_screen = is_on_screen(s.x, s.y)
@@ -1442,24 +1567,21 @@ class MeterApp:
                          else scale_at(*((s.x, s.y) if on_screen else (wa[2] - 1, wa[3] - 1))))
         w, h = self.size()
         x, y = (s.x, s.y) if on_screen else (wa[2] - w - self.S(16), wa[3] - h - self.S(16))
-        root.geometry("%dx%d+%d+%d" % (w, h, x, y))
-        root.attributes("-topmost", s.top_most)
-        root.attributes("-alpha", 1.0 if snapshot_path else s.opacity)
+        # 枠なしの小窓。ツールウィンドウにしてタスクバーと Alt+Tab に出さない。不透明度はレイヤードウィンドウで掛ける
+        ex = WS_EX_TOOLWINDOW | WS_EX_LAYERED | (WS_EX_TOPMOST if s.top_most else 0)
+        self.hwnd = user32.CreateWindowExW(ex, self.CLASS, "Claude Meter", WS_POPUP, x, y, w, h,
+                                           None, None, hinst, None)
+        self.set_opacity(1.0 if snapshot_path else s.opacity)
 
-        self.canvas.bind("<ButtonPress-1>", self._on_press)
-        self.canvas.bind("<B1-Motion>", self._on_motion)
-        self.canvas.bind("<ButtonRelease-1>", self._on_release)
-        self.canvas.bind("<Double-Button-1>", lambda e: self.refresh())
-        self.canvas.bind("<ButtonRelease-3>", lambda e: self._window_menu())
-
-        self.tray = None
         if snapshot_path is None:
-            self.tray = TrayIcon("Claude Meter", lambda: self.events.put(self.CMD_TOGGLE), self._tray_menu)
+            self.tray = TrayIcon(self.hwnd, WM_TRAY, "Claude Meter")
 
         self._schedule_refresh()
-        root.after(30 * 1000, self._on_clock)  # 残り時間とピーク表示の更新
-        root.after(100, self._poll_events)
-        root.after(0, self._on_shown)
+        user32.SetTimer(self.hwnd, self.TIMER_CLOCK, 30 * 1000, None)  # 残り時間とピーク表示の更新
+        user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+        user32.UpdateWindow(self.hwnd)
+        self.start_sweep()
+        self.refresh()
 
     # 座標とフォントは 100% 時の値で書き、S() で現在の拡大率に合わせる
     def S(self, v):
@@ -1504,56 +1626,112 @@ class MeterApp:
 
     def apply_scale(self, scale):
         self.scale = scale
-        # 負のサイズはピクセル指定（ポイント指定だとシステム DPI で換算されてしまう）
-        self.fonts["title"].configure(family="Yu Gothic UI", size=-self.S(12), weight="bold")
-        self.fonts["label"].configure(family="Yu Gothic UI", size=-self.S(12), weight="normal")
-        self.fonts["pct"].configure(family="Segoe UI", size=-self.S(13.33), weight="bold")
-        self.fonts["small"].configure(family="Yu Gothic UI", size=-self.S(10.67), weight="normal")
+        for f in self.fonts.values():
+            gdi32.DeleteObject(f)
+        self.fonts = {"title": make_font("Yu Gothic UI", self.S(12), True),
+                      "label": make_font("Yu Gothic UI", self.S(12)),
+                      "pct": make_font("Segoe UI", self.S(13.33), True),
+                      "small": make_font("Yu Gothic UI", self.S(10.67))}
 
-    def frame_hwnd(self):
-        return int(self.root.wm_frame(), 16)
+    # ---- メッセージ ----
+    def handle(self, hwnd, msg, wp, lp):
+        """処理したら結果を、そうでなければ None を返す（None なら既定の処理に回る）"""
+        if self.hwnd is None:
+            return None  # ウィンドウの作成中
+        if msg == WM_PAINT:
+            self.on_paint(hwnd)
+            return 0
+        if msg == WM_ERASEBKGND:
+            return 1
+        if msg == WM_NCHITTEST:
+            # どこをつかんでも移動できるよう、クライアント領域をタイトルバー扱いにする
+            hit = user32.DefWindowProcW(hwnd, msg, wp, lp)
+            return 2 if hit == 1 else hit  # HTCLIENT → HTCAPTION
+        if msg == WM_NCLBUTTONDBLCLK:
+            self.refresh()  # 既定のダブルクリック（最大化）は行わない
+            return 0
+        if msg == WM_NCRBUTTONUP:
+            self.run_menu()
+            return 0
+        if msg == WM_EXITSIZEMOVE:
+            self.check_dpi()
+            self.save_position()
+            return 0
+        if msg == WM_DPICHANGED:
+            if not self.scale_forced:
+                self.apply_scale((wp & 0xFFFF) / 96.0)
+                rc = ctypes.cast(lp, ctypes.POINTER(RECT)).contents
+                w, h = self.size()
+                user32.SetWindowPos(hwnd, None, rc.left, rc.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+                self.redraw()
+            return 0
+        if msg == WM_TIMER:
+            self.on_timer(wp)
+            return 0
+        if msg == WM_TRAY:
+            event = lp & 0xFFFF
+            if event == 0x0202:  # WM_LBUTTONUP
+                self.toggle_visible()
+            elif event == 0x0205:  # WM_RBUTTONUP
+                self.run_menu()
+            return 0
+        if msg == WM_RESULT:
+            try:
+                while True:
+                    self.on_result(self.events.get_nowait())
+            except queue.Empty:
+                pass
+            return 0
+        if msg == self.taskbar_created:  # エクスプローラーが再起動したらアイコンを登録し直す
+            if self.tray:
+                self.tray.add()
+            return 0
+        if msg == WM_DESTROY:
+            user32.PostQuitMessage(0)
+            return 0
+        return None
 
-    # ---- イベント ----
-    def _on_shown(self):
-        self.start_sweep()
-        self.refresh()
+    def on_timer(self, timer_id):
+        if timer_id == self.TIMER_CLOCK:
+            self.check_dpi()
+            self.redraw()
+            self.update_tray_text()
+        elif timer_id == self.TIMER_REFRESH:
+            self.refresh()
+        elif timer_id == self.TIMER_SWEEP:
+            if time.perf_counter() - self.sweep_t0 >= self.SWEEP_UP + self.SWEEP_HOLD + self.SWEEP_DOWN:
+                self.sweeping = False
+                user32.KillTimer(self.hwnd, self.TIMER_SWEEP)
+            self.redraw()
+        elif timer_id == self.TIMER_SNAPSHOT:
+            user32.KillTimer(self.hwnd, self.TIMER_SNAPSHOT)
+            self.save_snapshot()
 
-    def _poll_events(self):
-        try:
-            while True:
-                ev = self.events.get_nowait()
-                if isinstance(ev, UsageResult):
-                    self._on_result(ev)
-                else:
-                    self.run_command(ev)
-        except queue.Empty:
-            pass
-        self.root.after(100, self._poll_events)
+    def run(self):
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            dlg = self.settings_dialog
+            if dlg is not None and user32.IsDialogMessageW(dlg.hwnd, ctypes.byref(msg)):
+                continue  # 設定画面の Tab / Enter / Esc
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
 
+    # ---- 取得 ----
     def _schedule_refresh(self):
-        if self._refresh_job is not None:
-            self.root.after_cancel(self._refresh_job)
-        self._refresh_job = self.root.after(self.settings.refresh_minutes * 60 * 1000, self._on_refresh_timer)
-
-    def _on_refresh_timer(self):
-        self._refresh_job = None
-        self.refresh()
-        self._schedule_refresh()
-
-    def _on_clock(self):
-        self.check_dpi()
-        self.redraw()
-        self.update_tray_text()
-        self.root.after(30 * 1000, self._on_clock)
+        user32.SetTimer(self.hwnd, self.TIMER_REFRESH, self.settings.refresh_minutes * 60 * 1000, None)
 
     def refresh(self):
         if self.fetching:
             return
         self.fetching = True
         self.redraw()
-        threading.Thread(target=lambda: self.events.put(UsageClient.fetch()), daemon=True).start()
+        threading.Thread(target=self._fetch, daemon=True).start()
 
-    def _on_result(self, r):
+    def _fetch(self):
+        self.events.put(UsageClient.fetch())
+        user32.PostMessageW(self.hwnd, WM_RESULT, 0, 0)
+
+    def on_result(self, r):
         count = self.meter_count
         # 失敗時は前回値を残してエラーだけ差し替える
         if r.error is not None and self.last is not None and self.last.error is None:
@@ -1568,17 +1746,18 @@ class MeterApp:
             self.redraw()
         self.update_tray_text()
         if self.snapshot_path:
-            self.root.after(500, self.save_snapshot)
+            user32.SetTimer(self.hwnd, self.TIMER_SNAPSHOT, 500, None)
 
     def save_snapshot(self):
-        self.root.update()
-        x, y, w, h = window_rect(self.frame_hwnd())
+        user32.UpdateWindow(self.hwnd)
+        x, y, w, h = window_rect(self.hwnd)
         capture_png(self.snapshot_path, x, y, w, h)
         with open(self.snapshot_path + ".txt", "w", encoding="utf-8") as f:
             f.write("scale=%s monitor=%s size=%dx%d %s\n%s" % (self.scale, scale_at(x, y), w, h,
                                                                self.last.error or "", self.last.raw_body or ""))
         self.exit()
 
+    # ---- メニュー・ウィンドウ操作 ----
     def menu_items(self):
         return [(self.CMD_REFRESH, "今すぐ更新", False),
                 (self.CMD_TOPMOST, "常に手前に表示", self.settings.top_most),
@@ -1588,14 +1767,8 @@ class MeterApp:
                 None,
                 (self.CMD_EXIT, "終了", False)]
 
-    def _tray_menu(self, hwnd):
-        # トレイのスレッドで呼ばれるので、結果はキュー経由で tk スレッドに渡す
-        cmd = popup_menu(hwnd, self.menu_items())
-        if cmd:
-            self.events.put(cmd)
-
-    def _window_menu(self):
-        cmd = popup_menu(self.frame_hwnd(), self.menu_items())
+    def run_menu(self):
+        cmd = popup_menu(self.hwnd, self.menu_items())
         if cmd:
             self.run_command(cmd)
 
@@ -1613,21 +1786,18 @@ class MeterApp:
         elif cmd == self.CMD_EXIT:
             self.exit()
 
-    def _on_press(self, e):
-        self._drag = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
+    def set_top_most(self, on):
+        user32.SetWindowPos(self.hwnd, ctypes.c_void_p(HWND_TOPMOST if on else HWND_NOTOPMOST), 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
-    def _on_motion(self, e):
-        self.root.geometry("+%d+%d" % (e.x_root - self._drag[0], e.y_root - self._drag[1]))
+    def set_opacity(self, opacity):
+        user32.SetLayeredWindowAttributes(self.hwnd, 0, int(round(255 * opacity)), 2)  # LWA_ALPHA
 
-    def _on_release(self, e):
-        self.check_dpi()
-        self.save_position()
-
-    # 拡大率の違うモニターへ移ったら描き直す（tk は WM_DPICHANGED を扱わないため位置から判断する）
+    # 拡大率の違うモニターへ移ったら描き直す（WM_DPICHANGED が来ない場合の保険）
     def check_dpi(self):
         if self.scale_forced:
             return
-        x, y, w, h = window_rect(self.frame_hwnd())
+        x, y, w, h = window_rect(self.hwnd)
         new = scale_at(x + w // 2, y + h // 2)
         if abs(new - self.scale) > 0.01:
             self.apply_scale(new)
@@ -1635,48 +1805,45 @@ class MeterApp:
 
     def resize(self):
         w, h = self.size()
-        self.root.geometry("%dx%d" % (w, h))
+        user32.SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
         self.redraw()
 
     def save_position(self):
         if self.snapshot_path:
             return  # 動作確認では設定を書き換えない
-        self.settings.x = self.root.winfo_x()
-        self.settings.y = self.root.winfo_y()
+        x, y, _, _ = window_rect(self.hwnd)
+        self.settings.x, self.settings.y = x, y
         self.settings.save()
 
     def toggle_top_most(self):
         self.settings.top_most = not self.settings.top_most
-        self.root.attributes("-topmost", self.settings.top_most)
+        self.set_top_most(self.settings.top_most)
         self.settings.save()
 
     def toggle_visible(self):
-        if self.root.state() == "withdrawn":
-            self.root.deiconify()
-            self.root.attributes("-topmost", self.settings.top_most)
-            self.root.lift()
-            self.refresh()
+        if user32.IsWindowVisible(self.hwnd):
+            user32.ShowWindow(self.hwnd, SW_HIDE)
         else:
-            self.root.withdraw()
+            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+            self.set_top_most(self.settings.top_most)
+            self.refresh()
 
     # 表示形式の切り替えで大きさが変わったとき、画面外にはみ出さないよう戻す
     def keep_on_screen(self):
-        self.root.update_idletasks()
-        x, y, w, h = window_rect(self.frame_hwnd())
+        x, y, w, h = window_rect(self.hwnd)
         l, t, r, b = work_area(x + w // 2, y + h // 2)
         nx = max(l, min(x, r - w))
         ny = max(t, min(y, b - h))
-        self.root.geometry("+%d+%d" % (nx, ny))
+        user32.SetWindowPos(self.hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
         self.save_position()
 
     def show_settings(self):
         if self.settings_dialog is not None:
-            self.settings_dialog.lift()
-            self.settings_dialog.focus_force()
+            user32.SetForegroundWindow(self.settings_dialog.hwnd)
             return
-        x, y, w, h = window_rect(self.frame_hwnd())
-        self.settings_dialog = SettingsDialog(self.root, self.settings, is_startup_enabled(),
-                                              (x + w // 2, y + h // 2), self._settings_done)
+        x, y, w, h = window_rect(self.hwnd)
+        self.settings_dialog = SettingsDialog(self.settings, is_startup_enabled(), (x + w // 2, y + h // 2),
+                                              self._settings_done)
 
     def _settings_done(self, dlg):
         self.settings_dialog = None
@@ -1686,8 +1853,8 @@ class MeterApp:
         dlg.apply_to(self.settings)
         self.settings.save()
         self._schedule_refresh()
-        self.root.attributes("-topmost", self.settings.top_most)
-        self.root.attributes("-alpha", self.settings.opacity)
+        self.set_top_most(self.settings.top_most)
+        self.set_opacity(self.settings.opacity)
         self.peak = PeakClock()
         self.resize()
         self.keep_on_screen()
@@ -1700,7 +1867,7 @@ class MeterApp:
         if self.tray:
             self.tray.remove()
         self.save_position()
-        self.root.destroy()
+        user32.DestroyWindow(self.hwnd)
 
     def update_tray_text(self):
         if self.last is None or self.tray is None:
@@ -1724,16 +1891,7 @@ class MeterApp:
             return
         self.sweeping = True
         self.sweep_t0 = time.perf_counter()
-        if self._sweep_job is None:
-            self._sweep_tick()
-
-    def _sweep_tick(self):
-        if time.perf_counter() - self.sweep_t0 >= self.SWEEP_UP + self.SWEEP_HOLD + self.SWEEP_DOWN:
-            self.sweeping = False
-            self._sweep_job = None
-        else:
-            self._sweep_job = self.root.after(15, self._sweep_tick)
-        self.redraw()
+        user32.SetTimer(self.hwnd, self.TIMER_SWEEP, 15, None)
 
     # 経過時間に応じた針の位置。上りは 0→100%、下りは 100%→target
     def sweep_value(self, target):
@@ -1750,80 +1908,108 @@ class MeterApp:
         return 4 * x * x * x if x < 0.5 else 1 - (-2 * x + 2) ** 3 / 2  # easeInOutCubic
 
     # ---- 描画 ----
-    def text(self, s, font, c, x, y, anchor="nw"):
-        self.canvas.create_text(x, y, text=s, font=self.fonts[font], fill=color(c), anchor=anchor)
-
     def redraw(self):
+        if self.hwnd:
+            user32.InvalidateRect(self.hwnd, None, False)
+
+    def on_paint(self, hwnd):
+        ps = PAINTSTRUCT()
+        hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+        try:
+            # ちらつかないよう、メモリ上のビットマップに描いてから転送する
+            w, h = self.size()
+            mem = gdi32.CreateCompatibleDC(hdc)
+            bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
+            old = gdi32.SelectObject(mem, bmp)
+            try:
+                self.draw(mem, w, h)
+                gdi32.BitBlt(hdc, 0, 0, w, h, mem, 0, 0, 0x00CC0020)  # SRCCOPY
+            finally:
+                gdi32.SelectObject(mem, old)
+                gdi32.DeleteObject(bmp)
+                gdi32.DeleteDC(mem)
+        finally:
+            user32.EndPaint(hwnd, ctypes.byref(ps))
+
+    def text(self, s, font, c, x, y, anchor="nw"):
+        hdc = self.hdc
+        gdi32.SelectObject(hdc, self.fonts[font])
+        gdi32.SetTextColor(hdc, colorref(c))
+        gdi32.SetBkMode(hdc, 1)  # TRANSPARENT
+        gdi32.SetTextAlign(hdc, {"nw": 0, "ne": 2, "n": 6}[anchor])  # TA_LEFT / TA_RIGHT / TA_CENTER（上端基準）
+        gdi32.TextOutW(hdc, int(x), int(y), s, len(s))
+
+    def measure(self, s, font):
+        gdi32.SelectObject(self.hdc, self.fonts[font])
+        size = wt.SIZE()
+        gdi32.GetTextExtentPoint32W(self.hdc, s, len(s), ctypes.byref(size))
+        return size.cx
+
+    def draw(self, hdc, cw_, ch_):
         S = self.S
-        cv = self.canvas
-        cv.delete("all")
-        cw_, ch_ = self.size()
+        self.hdc = hdc
         pad = S(12)
         w = cw_ - pad * 2
+        self.painter = Painter(hdc, Theme.BACK)
+        try:
+            self.painter.rectangle(0, 0, cw_ - 1, ch_ - 1, Theme.BORDER, max(1, S(1)))
 
-        # 図形は self.painter に描き、最後に文字より下の画像として貼る
-        self.painter = Painter(cw_, ch_, Theme.BACK)
-        shapes = cv.create_image(0, 0, anchor="nw")
-        self.painter.rectangle(0, 0, cw_ - 1, ch_ - 1, Theme.BORDER, max(1, S(1)))
+            # ヘッダー
+            self.text("Claude Meter", "title", Theme.TEXT, pad, S(8))
+            status = "更新中…" if self.fetching else (self.last.fetched_at.strftime("%H:%M") + " 更新" if self.last else "")
+            self.text(status, "small", Theme.SUB, pad + w, S(10), "ne")
 
-        # ヘッダー
-        self.text("Claude Meter", "title", Theme.TEXT, pad, S(8))
-        status = "更新中…" if self.fetching else (self.last.fetched_at.strftime("%H:%M") + " 更新" if self.last else "")
-        self.text(status, "small", Theme.SUB, pad + w, S(10), "ne")
+            meters = self.meters()
+            big = [m for m in meters if not m[2]]
+            small = [m for m in meters if m[2]]
 
-        meters = self.meters()
-        big = [m for m in meters if not m[2]]
-        small = [m for m in meters if m[2]]
-
-        y = S(34)
-        if self.is_gauge:
-            sw = S(self.SMALL_CELL)
-            if self.is_vertical:
-                for label, win, _ in big:
-                    self.draw_gauge(label, win, pad, y, w)
+            y = S(34)
+            if self.is_gauge:
+                sw = S(self.SMALL_CELL)
+                if self.is_vertical:
+                    for label, win, _ in big:
+                        self.draw_gauge(label, win, pad, y, w)
+                        y += S(self.GAUGE_ROW)
+                    x0 = pad + (w - sw * len(small)) // 2  # 小さいメーターは中央に寄せて横に並べる
+                    for i, (label, win, _) in enumerate(small):
+                        self.draw_gauge(label, win, x0 + sw * i, y, sw, True)
+                    if small:
+                        y += S(self.SMALL_ROW)
+                else:
+                    cw = (w - sw * len(small)) // len(big)
+                    for i, (label, win, _) in enumerate(big):
+                        self.draw_gauge(label, win, pad + cw * i, y, cw)
+                    oy = S(self.GAUGE_ROW - self.SMALL_ROW) // 2  # 大きいメーターと上下の中央をそろえる
+                    for i, (label, win, _) in enumerate(small):
+                        self.draw_gauge(label, win, pad + cw * len(big) + sw * i, y + oy, sw, True)
                     y += S(self.GAUGE_ROW)
-                x0 = pad + (w - sw * len(small)) // 2  # 小さいメーターは中央に寄せて横に並べる
-                for i, (label, win, _) in enumerate(small):
-                    self.draw_gauge(label, win, x0 + sw * i, y, sw, True)
-                if small:
-                    y += S(self.SMALL_ROW)
             else:
-                cw = (w - sw * len(small)) // len(big)
-                for i, (label, win, _) in enumerate(big):
-                    self.draw_gauge(label, win, pad + cw * i, y, cw)
-                oy = S(self.GAUGE_ROW - self.SMALL_ROW) // 2  # 大きいメーターと上下の中央をそろえる
-                for i, (label, win, _) in enumerate(small):
-                    self.draw_gauge(label, win, pad + cw * len(big) + sw * i, y + oy, sw, True)
-                y += S(self.GAUGE_ROW)
-        else:
-            for label, win, _ in meters:
-                self.draw_meter(label, win, pad, y, w)
-                y += S(46)
+                for label, win, _ in meters:
+                    self.draw_meter(label, win, pad, y, w)
+                    y += S(46)
 
-        # ピーク／オフピーク
-        peak, change = self.peak.is_peak(self.settings, utc_now())
-        c = Theme.PEAK if peak else Theme.OFF_PEAK
-        self.painter.ellipse(pad, y + S(4), S(10), S(10), c)
-        self.text("ピークタイム" if peak else "オフピーク", "title", c, pad + S(15), y)
-        if change is not None:
-            when = ("終了 " if peak else "開始 ") + format_when(change) + "（" + format_span(change - dt.datetime.now()) + "）"
-            # 縦並びは幅が狭いので2行目に出す
-            if self.is_vertical:
-                self.text(when, "small", Theme.SUB, pad + S(15), y + S(19))
-            else:
-                self.text(when, "small", Theme.SUB, pad + w, y + S(2), "ne")
+            # ピーク／オフピーク
+            peak, change = self.peak.is_peak(self.settings, utc_now())
+            c = Theme.PEAK if peak else Theme.OFF_PEAK
+            self.painter.ellipse(pad, y + S(4), S(10), S(10), c)
+            self.text("ピークタイム" if peak else "オフピーク", "title", c, pad + S(15), y)
+            if change is not None:
+                when = ("終了 " if peak else "開始 ") + format_when(change) + "（" + format_span(change - dt.datetime.now()) + "）"
+                # 縦並びは幅が狭いので2行目に出す
+                if self.is_vertical:
+                    self.text(when, "small", Theme.SUB, pad + S(15), y + S(19))
+                else:
+                    self.text(when, "small", Theme.SUB, pad + w, y + S(2), "ne")
 
-        if self.last is not None and self.last.error is not None:
-            self.text(self.ellipsis(self.last.error, "small", w), "small", Theme.WARN, pad, ch_ - S(20))
-
-        self.photo = self.painter.to_photo(self.root)  # キャンバスが画像を参照している間は保持しておく
-        cv.itemconfigure(shapes, image=self.photo)
+            if self.last is not None and self.last.error is not None:
+                self.text(self.ellipsis(self.last.error, "small", w), "small", Theme.WARN, pad, ch_ - S(20))
+        finally:
+            self.painter.close()
 
     def ellipsis(self, s, font, width):
-        f = self.fonts[font]
-        if f.measure(s) <= width:
+        if self.measure(s, font) <= width:
             return s
-        while s and f.measure(s + "…") > width:
+        while s and self.measure(s + "…", font) > width:
             s = s[:-1]
         return s + "…"
 
@@ -1922,38 +2108,47 @@ class MeterApp:
             self.text(line, "small", Theme.SUB, cx, cy + S(o_sub2 if i else o_sub1), "n")
 
 
+def pump(seconds, dialog=None):
+    """メッセージを処理しながら待つ（動作確認用）"""
+    end = time.time() + seconds
+    msg = wt.MSG()
+    while time.time() < end:
+        while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+            if dialog is not None and user32.IsDialogMessageW(dialog.hwnd, ctypes.byref(msg)):
+                continue
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        time.sleep(0.01)
+
+
 def main():
     # exe 版と同じ名前のミューテックスで、どちらか一方だけが動くようにする
     mutex = kernel32.CreateMutexW(None, True, "ClaudeMeter_SingleInstance")
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
         return
     enable_dpi_awareness()
+    enable_visual_styles()
     args = sys.argv[1:]
-    root = tk.Tk()
 
     if len(args) >= 2 and args[0] == "--snapshot-settings":
         # 設定画面を PNG に保存して終了する（動作確認用）
         # 3つ目・4つ目の引数で開く位置（モニター）を指定できる
-        root.withdraw()
         at = (int(args[2]), int(args[3])) if len(args) >= 4 else (0, 0)
-        dlg = SettingsDialog(root, Settings.load(), False, at, lambda d: None)
-
-        def shot():
-            dlg.update()
-            capture_png(args[1], *window_rect(int(dlg.wm_frame(), 16)))
-            root.destroy()
-
-        root.after(800, shot)
-        root.mainloop()
+        dlg = SettingsDialog(Settings.load(), False, at, lambda d: None)
+        pump(0.8, dlg)
+        capture_png(args[1], *window_rect(dlg.hwnd))
         return
 
     snapshot = args[1] if len(args) >= 2 and args[0] == "--snapshot" else None
     forced = float(args[2]) if snapshot and len(args) >= 3 else 0.0
     style = args[3] if snapshot and len(args) >= 4 else None
-    MeterApp(root, snapshot, forced, style)
-    root.mainloop()
+    MeterApp(snapshot, forced, style).run()
     del mutex
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        log_exception()
+        raise

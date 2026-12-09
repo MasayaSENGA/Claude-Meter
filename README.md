@@ -10,7 +10,7 @@ Claude の利用制限の使用状況を、デスクトップの隅に小さく�
 
 管理者権限は不要です。Python 版と exe 版があり、機能は同じです。
 
-- **Python 版**（`ClaudeMeter.pyw`）: 署名済みの Python で動くので、Windows の Smart App Control（スマート アプリ コントロール）がオンでも起動できます。
+- **Python 版**（`ClaudeMeter.pyw`）: 標準ライブラリの `ctypes` だけで動きます（tkinter は不要）。python.org の Python でも、[uv](https://docs.astral.sh/uv/) が管理する Python でも動きます。署名済みの Python なら、Windows の Smart App Control（スマート アプリ コントロール）がオンでも起動できます。
 - **exe 版**（`bin\ClaudeMeter.exe`）: Python が要りません。ただし署名していないため、Smart App Control がオンだとブロックされます。
 
 表示形式はバーとスピードメーターから選べます（設定画面で切り替え）。
@@ -19,8 +19,14 @@ Claude の利用制限の使用状況を、デスクトップの隅に小さく�
 
 ## 使い方
 
-1. [python.org](https://www.python.org/downloads/windows/) の Python install manager（またはインストーラー）で Python 3.8 以降を入れます。tkinter が含まれる標準の構成で入れてください。追加のパッケージは要りません。Microsoft Store 版の Python でも動きますが、設定ファイルとレジストリへの書き込みが Store アプリ専用の領域に振り向けられます。そのため exe 版と設定を共有できず、「Windows 起動時に開始」も使えません。
-2. `ClaudeMeter.pyw` をダブルクリックして起動します（コンソール窓は出ません）。exe 版を使う場合は `bin\ClaudeMeter.exe` をダブルクリックします。
+1. Python 3.8 以降を入れます。[python.org](https://www.python.org/downloads/windows/) のインストーラー、または uv（`uv python install`）のどちらでも構いません。tkinter も追加のパッケージも要りません。Microsoft Store 版の Python でも動きますが、設定ファイルとレジストリへの書き込みが Store アプリ専用の領域に振り向けられます。そのため exe 版と設定を共有できず、「Windows 起動時に開始」も使えません。
+2. `ClaudeMeter.pyw` をダブルクリックして起動します（コンソール窓は出ません）。uv を使う場合は、このフォルダで次のコマンドを実行します（`.pyw` は `pythonw` で起動するのでコンソール窓は出ません）。exe 版を使う場合は `bin\ClaudeMeter.exe` をダブルクリックします。
+
+   ```powershell
+   uv run --no-project ClaudeMeter.pyw
+   ```
+
+   uv が入れる Python は署名されていないため、Smart App Control（またはアプリケーション制御ポリシー）が `pythonw.exe` を止めることがあります。その場合は python.org の署名済み Python で起動してください。
 3. 初回は Claude Code CLI でログインしておいてください（`claude` を起動して `/login`）。アプリはそのログイン情報（`%USERPROFILE%\.claude\.credentials.json`）を使います。
 
 | 操作 | 内容 |
